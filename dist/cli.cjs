@@ -5765,6 +5765,11 @@ function launchConfig(server, platform) {
     env: override.env ?? base.env ?? {}
   };
 }
+function launchPaths(server, platform) {
+  const { command, args } = launchConfig(server, platform);
+  const expand = (value) => value.replaceAll("${/}", "/").replaceAll("${pathSeparator}", "/");
+  return { command: expand(command), args: args.map(expand) };
+}
 function checkFiles(bundle) {
   const { manifest, entries } = bundle;
   const { server } = manifest;
@@ -5789,7 +5794,7 @@ function checkFiles(bundle) {
     if (!targets.includes(key)) warnings.push(`Unknown platform override "${key}". Use win32, darwin or linux.`);
   }
   for (const platform of platforms) {
-    const { command, args } = launchConfig(server, platform);
+    const { command, args } = launchPaths(server, platform);
     if (!command.trim()) errors.push(`${platform}: empty launch command.`);
     const local = /^\$\{__dirname\}[\\/]/;
     if (local.test(command) || /^\.?[\\/]/.test(command) || /^[A-Za-z]:/.test(command) || command.includes("/") || command.includes("\\") || entries.has(command)) {
@@ -5818,15 +5823,22 @@ var import_node_crypto = require("node:crypto");
 var import_promises3 = require("node:fs/promises");
 var import_node_path2 = require("node:path");
 var cpu = { 7: "ia32", 12: "arm", 16777223: "x64", 16777228: "arm64" };
-var elf = { 3: "ia32", 40: "arm", 62: "x64", 183: "arm64", 243: "riscv64" };
+var elf = { 3: "ia32", 40: "arm", 62: "x64", 183: "arm64" };
 var pe = { 332: "ia32", 452: "arm", 34404: "x64", 43620: "arm64" };
 var architectures = ["x64", "arm64", "ia32", "arm", "riscv64"];
+function riscvArch(buf) {
+  if (buf[4] === 2) return "riscv64";
+  if (buf[4] !== 1 || buf.length < 40) return "unknown";
+  const flags = buf[5] === 1 ? buf.readUInt32LE(36) : buf.readUInt32BE(36);
+  return flags & 32 ? "riscv64" : "riscv32";
+}
 function identify(buf) {
   if (buf.length < 20) return;
   const magic = buf.readUInt32BE();
   if (magic === 2135247942 && [1, 2].includes(buf[5])) {
     const id = buf[5] === 1 ? buf.readUInt16LE(18) : buf.readUInt16BE(18);
-    return { format: "ELF", os: "linux", arch: [elf[id] || "unknown"] };
+    const arch = id === 243 ? riscvArch(buf) : elf[id];
+    return { format: "ELF", os: "linux", arch: [arch || "unknown"] };
   }
   if (buf.readUInt16LE() === 23117 && buf.length >= 64) {
     const offset = buf.readUInt32LE(60);
@@ -5861,7 +5873,7 @@ async function inspectLaunchers(bundle, platforms, options2) {
   const headers = /* @__PURE__ */ new Map();
   const findings = [];
   for (const platform of platforms) {
-    const command = launchConfig(bundle.manifest.server, platform).command;
+    const command = launchPaths(bundle.manifest.server, platform).command;
     const path = command.replace(/^\$\{__dirname\}[\\/]/, "").replaceAll("\\", "/").replace(/^\.\//, "");
     if (!bundle.entries.has(path)) continue;
     if (!headers.has(path)) headers.set(path, await readHeader((0, import_node_path2.join)(bundle.root, path)));
@@ -5873,12 +5885,13 @@ async function inspectLaunchers(bundle, platforms, options2) {
     }
     const target = options2.arch ?? (options2.run && platform === process.platform ? process.arch : null);
     const info = `${platform} launcher "${path}" is ${binary.format} ${binary.arch.join("/")}`;
+    const otherPlatform = platform !== process.platform;
     let status = "pass", message2 = info;
     if (platform !== binary.os) {
-      status = (options2.run || options2.fix) && platform !== process.platform ? "warn" : "fail";
+      status = (options2.run || options2.fix) && otherPlatform ? "warn" : "fail";
       message2 += ` for ${binary.os}. The declared OS does not match.`;
     } else if (target && !binary.arch.includes(target)) {
-      status = binary.arch.includes("unknown") ? "warn" : "fail";
+      status = binary.arch.includes("unknown") || options2.run && otherPlatform ? "warn" : "fail";
       message2 += `. Expected native ${target}.`;
     }
     findings.push({ status, message: message2, binary: { path, platform, ...binary } });
@@ -6134,9 +6147,9 @@ async function message(response, id) {
   if (type !== "application/json" && !stream) throw new Problem("Expected application/json or text/event-stream.");
   if (!response.body) throw new Problem("Empty HTTP response from MCP endpoint.");
   const decoder = new TextDecoder();
-  let data = "", size = 0;
+  let data = "", size = 0, trailingCR = false;
   function parseFrame(frame) {
-    const event = frame.split(/\r?\n/).filter((s) => s.startsWith("data:")).map((s) => s.slice(5).trimStart()).join("\n");
+    const event = frame.split("\n").filter((s) => s.startsWith("data:")).map((s) => s.slice(5).trimStart()).join("\n");
     if (!event) return void 0;
     const value = decode(event);
     return value?.id === id && !value.method ? value : void 0;
@@ -6144,9 +6157,16 @@ async function message(response, id) {
   for await (const chunk of response.body) {
     size += chunk.byteLength;
     if (size > 4194304) throw new Problem("HTTP response exceeds 4 MiB.");
-    data += decoder.decode(chunk, { stream: true });
-    if (!stream) continue;
-    const frames = data.split(/\r?\n\r?\n/);
+    let text = decoder.decode(chunk, { stream: true });
+    if (!stream) {
+      data += text;
+      continue;
+    }
+    if (!text) continue;
+    if (trailingCR && text.startsWith("\n")) text = text.slice(1);
+    trailingCR = text.endsWith("\r");
+    data += text.replace(/\r\n?/g, "\n");
+    const frames = data.split("\n\n");
     data = frames.pop();
     for (const frame of frames) {
       const value = parseFrame(frame);
@@ -6242,6 +6262,11 @@ var maxDepth = 32;
 var record = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 var own = (v, key) => Object.hasOwn(v, key);
 var unique = (items) => [...new Set(items)].sort();
+var sizeBounds = ["minLength", "maxLength", "minItems", "maxItems"];
+var numericBounds = [
+  ["minimum", "exclusiveMinimum"],
+  ["maximum", "exclusiveMaximum"]
+];
 var hashChoice = (text) => (0, import_node_crypto3.createHash)("sha256").update(text).digest("hex");
 var legacyChoices = /* @__PURE__ */ Symbol("legacyChoices");
 function sortKeys(_, value) {
@@ -6266,7 +6291,7 @@ function shape(schema, depth = 0) {
     if (raw !== sorted) (node[legacyChoices] ??= /* @__PURE__ */ new Set()).add(hashChoice(raw));
     return hashChoice(sorted);
   }));
-  for (const key of ["minimum", "maximum", "minLength", "maxLength", "minItems", "maxItems"]) {
+  for (const key of [...numericBounds.flat(), ...sizeBounds]) {
     if (Number.isFinite(schema[key])) node[key] = schema[key];
   }
   if (["$ref", "oneOf", "allOf", "anyOf", "not", "pattern", "if"].some((k) => own(schema, k))) node.opaque = true;
@@ -6302,6 +6327,17 @@ async function readBaseline(file) {
     throw new Problem("Invalid baseline. Supply an MCP Compat snapshot of at most 8 MiB.");
   }
 }
+function effectiveBound(node, inclusiveKey, exclusiveKey, tighter) {
+  const inclusive = node[inclusiveKey];
+  const exclusive = node[exclusiveKey];
+  if (Number.isFinite(exclusive) && (!Number.isFinite(inclusive) || exclusive === inclusive || tighter(exclusive, inclusive)))
+    return { value: exclusive, key: exclusiveKey, exclusive: true };
+  if (Number.isFinite(inclusive)) return { value: inclusive, key: inclusiveKey, exclusive: false };
+}
+function integerEndpoint({ value, exclusive }, lower) {
+  if (lower) return exclusive ? BigInt(Math.floor(value)) + 1n : BigInt(Math.ceil(value));
+  return exclusive ? BigInt(Math.ceil(value)) - 1n : BigInt(Math.floor(value));
+}
 async function compareBaseline(file, contracts, protocol) {
   const { tools: before, protocol: previous } = await readBaseline(file);
   const changes = [];
@@ -6322,9 +6358,20 @@ async function compareBaseline(file, contracts, protocol) {
       if (!old.required?.includes(key)) fail(`${path}.${key} is now required.`);
     }
     if (now.closed && !old.closed) fail(`${path} now rejects additional properties.`);
-    for (const key of ["minimum", "maximum", "minLength", "maxLength", "minItems", "maxItems"]) {
+    const integerOnly = old.types?.includes("integer") && !old.types.includes("number");
+    for (const [inclusiveKey, exclusiveKey] of numericBounds) {
+      const lower = inclusiveKey === "minimum";
+      const tighter = (a, b) => lower ? a > b : a < b;
+      const next = effectiveBound(now, inclusiveKey, exclusiveKey, tighter);
+      if (!next) continue;
+      const previous2 = effectiveBound(old, inclusiveKey, exclusiveKey, tighter);
+      if (!previous2 || (integerOnly ? tighter(integerEndpoint(next, lower), integerEndpoint(previous2, lower)) : tighter(next.value, previous2.value) || next.value === previous2.value && next.exclusive && !previous2.exclusive))
+        fail(`${path} tightened ${next.key}.`);
+    }
+    for (const key of sizeBounds) {
+      if (!own(now, key)) continue;
       if (now[key] === 0 && (key === "minLength" || key === "minItems")) continue;
-      if (own(now, key) && (!own(old, key) || (key.startsWith("min") ? now[key] > old[key] : now[key] < old[key])))
+      if (!own(old, key) || (key.startsWith("min") ? now[key] > old[key] : now[key] < old[key]))
         fail(`${path} tightened ${key}.`);
     }
     for (const [key, value] of Object.entries(old.properties ?? {})) {
@@ -6423,7 +6470,8 @@ async function resolveLaunch(bundle, file) {
   const vars = /* @__PURE__ */ new Map([["__dirname", root], ["/", import_node_path5.sep], ["pathSeparator", import_node_path5.sep], ["HOME", (0, import_node_os3.homedir)()]]);
   for (const [key, option] of Object.entries(manifest.user_config ?? {})) {
     const value = Object.hasOwn(input, key) ? input[key] : option.default;
-    if (option.required && (value == null || value === "" || Array.isArray(value) && !value.length)) {
+    const values = Array.isArray(value) ? value : [value];
+    if (option.required && (!values.length || values.some((item) => item == null || item === ""))) {
       throw new Problem(`Required user_config.${key} is missing. Provide a test value with --config.`);
     }
     vars.set("user_config." + key, value ?? "");
@@ -6841,6 +6889,9 @@ function htmlReport(view, report) {
     <p>${report.repair?.path === p.path ? "Owner execute restored and SHA-256 verified. The publisher should preserve this permission in future builds." : "Use --fix on the matching Unix host or set owner execute when packing the launcher."}</p></details>`);
   const tools = report.tools?.length ? `<details><summary>Discovered tools (${count(report)})</summary>
     <ul>${report.tools.map((name) => `<li>${safe(name)}</li>`).join("")}</ul></details>` : "";
+  const untestedTools = report.toolTests?.missingTools ?? [];
+  const untested = untestedTools.length ? `<h2>Tools without tests</h2>
+    <ul>${untestedTools.map((name) => `<li>${safe(name)}</li>`).join("")}</ul>` : "";
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
@@ -6852,6 +6903,7 @@ function htmlReport(view, report) {
 <div class="heading"><h1>${safe(view.name)}</h1><span class="state ${outcome}">${outcome}</span></div>
 <dl>${fields.map(([k, v]) => `<div><dt>${k}</dt><dd><code>${safe(v)}</code></dd></div>`).join("")}</dl>
 ${report.toolTests ? "<p>" + safe(suiteSummary(report)) + "</p>" : ""}
+${untested}
 <h2>Checks</h2><section role="table" aria-label="Check results">
 <div class="row labels" role="row">${["Time (UTC)", "Stage", "Result", "Details"].map((label2) => `<small role="columnheader">${label2}</small>`).join("")}</div>
 ${rows.join("\n")}</section>
@@ -7007,7 +7059,7 @@ function initTests(options2) {
 async function testTools({ options: options2, report, definitions, call, remaining, add }) {
   const tests = options2.tests, summary = report.toolTests;
   const worker = validator(remaining);
-  const compiled = /* @__PURE__ */ new Set(), planned = new Set(tests.map((t) => t.tool)), covered = /* @__PURE__ */ new Set();
+  const compiled = /* @__PURE__ */ new Set(), covered = /* @__PURE__ */ new Set();
   const headers = [];
   const finish = (i, error) => {
     const c = summary.cases[i];
@@ -7043,10 +7095,13 @@ async function testTools({ options: options2, report, definitions, call, remaini
         break;
       }
     }
-    const missing = report.tools?.filter((name) => !planned.has(name)) ?? [];
-    if (missing.length && options2.requireAll) {
-      add("fail", missing.length + " discovered tools have no test case.");
-      return;
+    if (options2.requireAll) {
+      const planned = new Set(tests.map((t) => t.tool));
+      summary.missingTools = report.tools?.filter((name) => !planned.has(name)) ?? [];
+      if (summary.missingTools.length) {
+        add("fail", summary.missingTools.length + " discovered tools have no test case.");
+        return;
+      }
     }
     if (summary.failed) return;
     if (options2.dryRun) {

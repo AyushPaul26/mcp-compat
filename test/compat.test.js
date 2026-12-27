@@ -142,6 +142,21 @@ test('a Windows-packed direct Unix launcher needs executable metadata', async ()
   assert.equal(check(await pack(0o100755)).ok, true);
 });
 
+test('a CPU mismatch on another OS fails static checks but allows a host probe', async () => {
+  const other = process.platform === 'linux' ? 'darwin' : 'linux';
+  const { binary } = nativeFixture(other, process.arch === 'arm64' ? 'x64' : 'arm64');
+  const manifest = structuredClone(example);
+  manifest.compatibility = { platforms: [process.platform, other] };
+  manifest.server.mcp_config.platform_overrides = { [other]: { command: '${__dirname}/launcher' } };
+  const path = await zip([['manifest.json', JSON.stringify(manifest)], ['server.cjs', hello],
+    ['launcher', binary, 0o100755]]);
+  const flags = ['--arch', process.arch];
+  assert.match(error(path, flags), /Expected native/);
+  const report = check(path, [...flags, '--run']);
+  assert.ok(report.checks.some(c => c.stage === 'binary' && c.status === 'warn' && /Expected native/.test(c.message)));
+  assert.deepEqual(report.tools, ['hello']);
+});
+
 test('unsupported OS and missing commands have clear diagnostics', async () => {
   const manifest = structuredClone(example);
   manifest.compatibility = { platforms: [process.platform === 'win32' ? 'linux' : 'win32'] };
@@ -166,6 +181,64 @@ function nativeFixture(os, cpu = 'x64') {
     server: { type: 'binary', entry_point: 'launcher', mcp_config: { command: '${__dirname}/launcher' } } };
   return { binary, manifest };
 }
+
+test('--arch riscv64 distinguishes 32-bit and 64-bit RISC-V ELF launchers', async () => {
+  const { manifest, binary } = nativeFixture('linux');
+  binary.writeUInt16LE(243, 18); // EM_RISCV
+  const pack = elfClass => {
+    binary[4] = elfClass;
+    return zip([['manifest.json', JSON.stringify(manifest)], ['launcher', binary, 0o100755]]);
+  };
+  const flags = ['--arch', 'riscv64'];
+  assert.match(error(await pack(1), flags), /ELF riscv32.*Expected native riscv64/);
+  const good = check(await pack(2), flags);
+  assert.ok(good.checks.some(c => c.status === 'pass' && /ELF riscv64/.test(c.message)));
+  const invalid = check(await pack(0), flags);
+  assert.ok(invalid.checks.some(c => c.status === 'warn' && /ELF unknown/.test(c.message)));
+
+  binary[5] = 2; // ELFDATA2MSB
+  binary.writeUInt16BE(243, 18);
+  assert.match(error(await pack(1), flags), /ELF riscv32.*Expected native riscv64/);
+  assert.ok(check(await pack(2), flags).checks.some(c => c.status === 'pass' && /ELF riscv64/.test(c.message)));
+});
+
+test('ELF32 RV64ILP32 launchers target RV64 in either byte order', async () => {
+  const { manifest, binary } = nativeFixture('linux');
+  binary[4] = 1; // ELFCLASS32
+  const pack = bytes => zip([['manifest.json', JSON.stringify(manifest)], ['launcher', bytes, 0o100755]]);
+  const flags = ['--arch', 'riscv64'];
+  for (const order of [1, 2]) {
+    binary[5] = order;
+    const endian = order === 1 ? 'LE' : 'BE';
+    binary[`writeUInt16${endian}`](243, 18);
+    binary[`writeUInt32${endian}`](0x25, 36); // RV64ILP32 with RVC and double-float flags
+    const report = check(await pack(binary), flags);
+    assert.ok(report.checks.some(c => c.status === 'pass' && /ELF riscv64/.test(c.message)));
+    binary[`writeUInt32${endian}`](0x05, 36);
+    assert.match(error(await pack(binary), flags), /ELF riscv32/);
+  }
+  const truncated = check(await pack(binary.subarray(0, 39)), flags);
+  assert.ok(truncated.checks.some(c => c.status === 'warn' && /ELF unknown/.test(c.message)));
+});
+
+test('separator placeholders resolve to the bundled launcher for file and CPU checks', async () => {
+  const { manifest, binary } = nativeFixture('linux');
+  manifest.server.entry_point = 'bin/launcher';
+  manifest.server.mcp_config.command = '${__dirname}${/}bin${pathSeparator}launcher';
+  const pack = mode => zip([['manifest.json', JSON.stringify(manifest)], ['bin/launcher', binary, mode]]);
+  const file = await pack(0o100755);
+  check(file, ['--arch', 'x64']);
+  assert.match(error(file, ['--arch', 'arm64']), /Expected native arm64/);
+  assert.match(error(await pack(0o100644)), /execute bit/);
+});
+
+test('separator placeholders in bundled arguments still require the file to exist', async () => {
+  const manifest = structuredClone(example);
+  manifest.server.mcp_config.args = ['${__dirname}${pathSeparator}server.cjs'];
+  check(await fixture({ manifest }), ['--run']);
+  manifest.server.mcp_config.args = ['${__dirname}${pathSeparator}missing${/}server.cjs'];
+  assert.match(error(await fixture({ manifest })), /missing file "missing\/server.cjs"/);
+});
 
 test('publisher repair changes just the mode byte, refuses signatures and never overwrites', async () => {
   for (const os of ['linux', 'darwin']) {
@@ -257,6 +330,26 @@ test('user_config is explicit, respects platform overrides, and does not leak in
   assert.doesNotMatch(JSON.stringify(report), /private example/);
 });
 
+test('required user_config lists reject missing entries before launching the server', async () => {
+  const manifest = structuredClone(example);
+  manifest.user_config = { folders: { type: 'directory', title: 'Folders', description: 'Example', required: true, multiple: true } };
+  manifest.server.mcp_config.args.push('${user_config.folders}');
+  const received = join(root, 'received.json');
+  const server = `require('node:fs').writeFileSync(${JSON.stringify(received)}, JSON.stringify(process.argv.slice(2)));\n` + hello;
+  const file = await fixture({ manifest, server });
+  const config = join(root, 'folders.json');
+  const flags = ['--run', '--config', config];
+  for (const folders of [['first', ''], [null, 'second'], []]) {
+    writeFileSync(config, JSON.stringify({ folders }));
+    assert.match(error(file, flags), /Required user_config\.folders is missing/);
+    assert.equal(existsSync(received), false);
+  }
+  const folders = ['first', 'second'];
+  writeFileSync(config, JSON.stringify({ folders }));
+  check(file, flags);
+  assert.deepEqual(JSON.parse(readFileSync(received, 'utf8')), folders);
+});
+
 test('invalid options produce usage status 2', () => {
   for (const args of [['--timeout', '-10'], ['--protocol', 'weird'], ['--require-tool', 'hello'], ['--unknown']]) {
     check('examples/hello', args, 2);
@@ -266,7 +359,7 @@ test('invalid options produce usage status 2', () => {
 test('Action reports outputs, summary and a nonzero exit for a missing tool', async () => {
   const output = join(root, 'out');
   const summary = join(root, 'summary');
-  const env = { INPUT_BUNDLE: await fixture(), INPUT_RUN: 'true', 'INPUT_REQUIRE-TOOLS': 'hello',
+  const env = { INPUT_BUNDLE: await fixture(), INPUT_RUN: 'true', INPUT_PROTOCOL: 'modern', 'INPUT_REQUIRE-TOOLS': 'hello',
     GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: summary };
   assert.equal(execute(['action.cjs'], env).status, 0);
   assert.match(readFileSync(output, 'utf8'), /result=pass\nprotocol=2026-07-28\ntool-count=1/);

@@ -60,6 +60,8 @@ jobs:
         with:
           bundle: hello.mcpb
           run: 'true'
+          # The output check requires modern discovery, even on a slow runner.
+          protocol: modern
           require-tools: hello
           tool-tests: examples/hello.tests.json
           require-all-tools: 'true'

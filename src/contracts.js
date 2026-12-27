@@ -7,6 +7,11 @@ const maxDepth = 32;
 const record = v => v !== null && typeof v === 'object' && !Array.isArray(v);
 const own = (v, key) => Object.hasOwn(v, key);
 const unique = items => [...new Set(items)].sort();
+const sizeBounds = ['minLength', 'maxLength', 'minItems', 'maxItems'];
+const numericBounds = [
+  ['minimum', 'exclusiveMinimum'],
+  ['maximum', 'exclusiveMaximum'],
+];
 const hashChoice = text => createHash('sha256').update(text).digest('hex');
 const legacyChoices = Symbol('legacyChoices');
 
@@ -35,7 +40,7 @@ export function shape(schema, depth = 0) {
     if (raw !== sorted) (node[legacyChoices] ??= new Set()).add(hashChoice(raw));
     return hashChoice(sorted);
   }));
-  for (const key of ['minimum', 'maximum', 'minLength', 'maxLength', 'minItems', 'maxItems']) {
+  for (const key of [...numericBounds.flat(), ...sizeBounds]) {
     if (Number.isFinite(schema[key])) node[key] = schema[key];
   }
   if (['$ref', 'oneOf', 'allOf', 'anyOf', 'not', 'pattern', 'if'].some(k => own(schema, k))) node.opaque = true;
@@ -76,6 +81,21 @@ async function readBaseline(file) {
   }
 }
 
+function effectiveBound(node, inclusiveKey, exclusiveKey, tighter) {
+  const inclusive = node[inclusiveKey];
+  const exclusive = node[exclusiveKey];
+  if (Number.isFinite(exclusive) &&
+      (!Number.isFinite(inclusive) || exclusive === inclusive || tighter(exclusive, inclusive)))
+    return { value: exclusive, key: exclusiveKey, exclusive: true };
+  if (Number.isFinite(inclusive)) return { value: inclusive, key: inclusiveKey, exclusive: false };
+}
+
+function integerEndpoint({ value, exclusive }, lower) {
+  // Use exact integer steps even when the bound is too large for Number to add one.
+  if (lower) return exclusive ? BigInt(Math.floor(value)) + 1n : BigInt(Math.ceil(value));
+  return exclusive ? BigInt(Math.ceil(value)) - 1n : BigInt(Math.floor(value));
+}
+
 export async function compareBaseline(file, contracts, protocol) {
   const { tools: before, protocol: previous } = await readBaseline(file);
   const changes = [];
@@ -96,9 +116,23 @@ export async function compareBaseline(file, contracts, protocol) {
       if (!old.required?.includes(key)) fail(`${path}.${key} is now required.`);
     }
     if (now.closed && !old.closed) fail(`${path} now rejects additional properties.`);
-    for (const key of ['minimum', 'maximum', 'minLength', 'maxLength', 'minItems', 'maxItems']) {
+    // Only the old schema determines which numeric inputs existing clients could send.
+    const integerOnly = old.types?.includes('integer') && !old.types.includes('number');
+    for (const [inclusiveKey, exclusiveKey] of numericBounds) {
+      const lower = inclusiveKey === 'minimum';
+      const tighter = (a, b) => lower ? a > b : a < b;
+      const next = effectiveBound(now, inclusiveKey, exclusiveKey, tighter);
+      if (!next) continue;
+      const previous = effectiveBound(old, inclusiveKey, exclusiveKey, tighter);
+      if (!previous || (integerOnly
+        ? tighter(integerEndpoint(next, lower), integerEndpoint(previous, lower))
+        : tighter(next.value, previous.value) || (next.value === previous.value && next.exclusive && !previous.exclusive)))
+        fail(`${path} tightened ${next.key}.`);
+    }
+    for (const key of sizeBounds) {
+      if (!own(now, key)) continue;
       if (now[key] === 0 && (key === 'minLength' || key === 'minItems')) continue;
-      if (own(now, key) && (!own(old, key) || (key.startsWith('min') ? now[key] > old[key] : now[key] < old[key])))
+      if (!own(old, key) || (key.startsWith('min') ? now[key] > old[key] : now[key] < old[key]))
         fail(`${path} tightened ${key}.`);
     }
     for (const [key, value] of Object.entries(old.properties ?? {})) {

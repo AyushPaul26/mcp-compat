@@ -1,18 +1,27 @@
 import { open } from 'node:fs/promises';
 import { join } from 'node:path';
-import { launchConfig } from './bundle.js';
+import { launchPaths } from './bundle.js';
 
 const cpu = { 7: 'ia32', 12: 'arm', 0x1000007: 'x64', 0x100000c: 'arm64' };
-const elf = { 3: 'ia32', 40: 'arm', 62: 'x64', 183: 'arm64', 243: 'riscv64' };
+const elf = { 3: 'ia32', 40: 'arm', 62: 'x64', 183: 'arm64' };
 const pe = { 0x14c: 'ia32', 0x1c4: 'arm', 0x8664: 'x64', 0xaa64: 'arm64' };
 export const architectures = ['x64', 'arm64', 'ia32', 'arm', 'riscv64'];
+
+function riscvArch(buf) {
+  if (buf[4] === 2) return 'riscv64';
+  // ELF32 can also target RV64. Its e_flags field is at bytes 36–39.
+  if (buf[4] !== 1 || buf.length < 40) return 'unknown';
+  const flags = buf[5] === 1 ? buf.readUInt32LE(36) : buf.readUInt32BE(36);
+  return (flags & 0x20) ? 'riscv64' : 'riscv32'; // EF_RISCV_RV64ILP32
+}
 
 export function identify(buf) {
   if (buf.length < 20) return;
   const magic = buf.readUInt32BE();
   if (magic === 0x7f454c46 && [1, 2].includes(buf[5])) {
     const id = buf[5] === 1 ? buf.readUInt16LE(18) : buf.readUInt16BE(18);
-    return { format: 'ELF', os: 'linux', arch: [elf[id] || 'unknown'] };
+    const arch = id === 243 ? riscvArch(buf) : elf[id];
+    return { format: 'ELF', os: 'linux', arch: [arch || 'unknown'] };
   }
   if (buf.readUInt16LE() === 0x5a4d && buf.length >= 64) {
     const offset = buf.readUInt32LE(60);
@@ -50,7 +59,7 @@ export async function inspectLaunchers(bundle, platforms, options) {
   const headers = new Map();
   const findings = [];
   for (const platform of platforms) {
-    const command = launchConfig(bundle.manifest.server, platform).command;
+    const command = launchPaths(bundle.manifest.server, platform).command;
     const path = command.replace(/^\$\{__dirname\}[\\/]/, '').replaceAll('\\', '/').replace(/^\.\//, '');
     if (!bundle.entries.has(path)) continue;
     if (!headers.has(path)) headers.set(path, await readHeader(join(bundle.root, path)));
@@ -62,13 +71,14 @@ export async function inspectLaunchers(bundle, platforms, options) {
     }
     const target = options.arch ?? (options.run && platform === process.platform ? process.arch : null);
     const info = `${platform} launcher "${path}" is ${binary.format} ${binary.arch.join('/')}`;
+    const otherPlatform = platform !== process.platform;
     let status = 'pass', message = info;
     if (platform !== binary.os) {
       // A host probe can still verify its own launcher when another target is misdeclared.
-      status = (options.run || options.fix) && platform !== process.platform ? 'warn' : 'fail';
+      status = (options.run || options.fix) && otherPlatform ? 'warn' : 'fail';
       message += ` for ${binary.os}. The declared OS does not match.`;
     } else if (target && !binary.arch.includes(target)) {
-      status = binary.arch.includes('unknown') ? 'warn' : 'fail';
+      status = binary.arch.includes('unknown') || (options.run && otherPlatform) ? 'warn' : 'fail';
       message += `. Expected native ${target}.`;
     }
     findings.push({ status, message, binary: { path, platform, ...binary } });

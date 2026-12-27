@@ -23,4 +23,4 @@ Checks are static by default. For trusted bundles, use `--run` to start the serv
     bundle: server.mcpb
 ~~~
 
-[Guide](https://github.com/davynaut/mcp-compat/blob/v0.4.0/docs/guide.md) · [Test results](https://github.com/davynaut/mcp-compat/tree/v0.4.0/docs/compatibility) · [npm](https://www.npmjs.com/package/mcp-bundle-checker) · [MIT](https://github.com/davynaut/mcp-compat/blob/v0.4.0/LICENSE)
+[Guide](https://github.com/davynaut/mcp-compat/blob/v0.4.0/docs/guide.md) · [Test results](https://github.com/davynaut/mcp-compat/tree/v0.4.0/docs/compatibility) · [Contribute](https://github.com/davynaut/mcp-compat/blob/main/CONTRIBUTING.md) · [npm](https://www.npmjs.com/package/mcp-bundle-checker) · [MIT](https://github.com/davynaut/mcp-compat/blob/v0.4.0/LICENSE)
