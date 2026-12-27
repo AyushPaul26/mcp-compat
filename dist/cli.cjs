@@ -6262,6 +6262,11 @@ var maxDepth = 32;
 var record = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 var own = (v, key) => Object.hasOwn(v, key);
 var unique = (items) => [...new Set(items)].sort();
+var sizeBounds = ["minLength", "maxLength", "minItems", "maxItems"];
+var numericBounds = [
+  ["minimum", "exclusiveMinimum"],
+  ["maximum", "exclusiveMaximum"]
+];
 function shape(schema, depth = 0) {
   if (!record(schema) || depth > maxDepth) return { opaque: true };
   const node = {};
@@ -6274,7 +6279,7 @@ function shape(schema, depth = 0) {
   if (schema.additionalProperties === false) node.closed = true;
   const choices = own(schema, "const") ? [schema.const] : schema.enum;
   if (Array.isArray(choices)) node.choices = unique(choices.map((v) => (0, import_node_crypto3.createHash)("sha256").update(JSON.stringify(v)).digest("hex")));
-  for (const key of ["minimum", "maximum", "minLength", "maxLength", "minItems", "maxItems"]) {
+  for (const key of [...numericBounds.flat(), ...sizeBounds]) {
     if (Number.isFinite(schema[key])) node[key] = schema[key];
   }
   if (["$ref", "oneOf", "allOf", "anyOf", "not", "pattern", "if"].some((k) => own(schema, k))) node.opaque = true;
@@ -6310,6 +6315,17 @@ async function readBaseline(file) {
     throw new Problem("Invalid baseline. Supply an MCP Compat snapshot of at most 8 MiB.");
   }
 }
+function effectiveBound(node, inclusiveKey, exclusiveKey, tighter) {
+  const inclusive = node[inclusiveKey];
+  const exclusive = node[exclusiveKey];
+  if (Number.isFinite(exclusive) && (!Number.isFinite(inclusive) || exclusive === inclusive || tighter(exclusive, inclusive)))
+    return { value: exclusive, key: exclusiveKey, exclusive: true };
+  if (Number.isFinite(inclusive)) return { value: inclusive, key: inclusiveKey, exclusive: false };
+}
+function integerEndpoint({ value, exclusive }, lower) {
+  if (lower) return exclusive ? BigInt(Math.floor(value)) + 1n : BigInt(Math.ceil(value));
+  return exclusive ? BigInt(Math.ceil(value)) - 1n : BigInt(Math.floor(value));
+}
 async function compareBaseline(file, contracts, protocol) {
   const { tools: before, protocol: previous } = await readBaseline(file);
   const changes = [];
@@ -6326,16 +6342,20 @@ async function compareBaseline(file, contracts, protocol) {
       if (!old.required?.includes(key)) fail(`${path}.${key} is now required.`);
     }
     if (now.closed && !old.closed) fail(`${path} now rejects additional properties.`);
-    const integerBounds = old.types?.includes("integer") && !old.types.includes("number");
-    for (const key of ["minimum", "maximum", "minLength", "maxLength", "minItems", "maxItems"]) {
+    const integerOnly = old.types?.includes("integer") && !old.types.includes("number");
+    for (const [inclusiveKey, exclusiveKey] of numericBounds) {
+      const lower = inclusiveKey === "minimum";
+      const tighter = (a, b) => lower ? a > b : a < b;
+      const next = effectiveBound(now, inclusiveKey, exclusiveKey, tighter);
+      if (!next) continue;
+      const previous2 = effectiveBound(old, inclusiveKey, exclusiveKey, tighter);
+      if (!previous2 || (integerOnly ? tighter(integerEndpoint(next, lower), integerEndpoint(previous2, lower)) : tighter(next.value, previous2.value) || next.value === previous2.value && next.exclusive && !previous2.exclusive))
+        fail(`${path} tightened ${next.key}.`);
+    }
+    for (const key of sizeBounds) {
       if (!own(now, key)) continue;
       if (now[key] === 0 && (key === "minLength" || key === "minItems")) continue;
-      let bound = old[key];
-      if (integerBounds && Number.isFinite(bound)) {
-        if (key === "minimum") bound = Math.ceil(bound);
-        if (key === "maximum") bound = Math.floor(bound);
-      }
-      if (!own(old, key) || (key.startsWith("min") ? now[key] > bound : now[key] < bound))
+      if (!own(old, key) || (key.startsWith("min") ? now[key] > old[key] : now[key] < old[key]))
         fail(`${path} tightened ${key}.`);
     }
     for (const [key, value] of Object.entries(old.properties ?? {})) {

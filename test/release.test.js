@@ -126,6 +126,60 @@ test('baseline bounds compare the integer values accepted by the previous schema
   }
 });
 
+test('baseline detects tighter exclusive numeric bounds and accepts relaxations', async () => {
+  const path = file('exclusive-bounds.json');
+  const tools = bounds => new Map([['search', shape({ type: 'object', properties: {
+    offset: { type: 'number', ...bounds },
+  } })]]);
+  const tightened = (...keys) => keys.map(key => ({
+    status: 'fail', message: `search.offset tightened ${key}.`,
+  }));
+
+  // This snapshot has the same fields as one written by an older release.
+  writeFileSync(path, snapshot(tools({ minimum: 0, maximum: 10 })));
+  const exclusive = tools({ exclusiveMinimum: 0, exclusiveMaximum: 10 });
+  assert.deepEqual(await compareBaseline(path, exclusive), tightened('exclusiveMinimum', 'exclusiveMaximum'));
+  assert.deepEqual(await compareBaseline(path, tools({ exclusiveMinimum: -1, exclusiveMaximum: 11 })), []);
+
+  const exclusiveSnapshot = snapshot(exclusive);
+  assert.deepEqual(JSON.parse(exclusiveSnapshot).tools.search.properties.offset, {
+    types: ['number'], exclusiveMinimum: 0, exclusiveMaximum: 10,
+  });
+  writeFileSync(path, exclusiveSnapshot);
+  assert.deepEqual(await compareBaseline(path, tools({ minimum: 0.1, maximum: 9.9 })),
+    tightened('minimum', 'maximum'));
+  assert.deepEqual(await compareBaseline(path, tools({ minimum: 0, maximum: 10 })), []);
+  assert.deepEqual(await compareBaseline(path, tools({})), []);
+
+  writeFileSync(path, snapshot(tools({})));
+  assert.deepEqual(await compareBaseline(path, exclusive), tightened('exclusiveMinimum', 'exclusiveMaximum'));
+});
+
+test('baseline compares the effective numeric bounds of each integer schema', async () => {
+  const path = file('effective-integer-bounds.json');
+  const tools = bounds => new Map([['search', shape({ type: 'object', properties: {
+    offset: { type: ['integer', 'null'], ...bounds },
+  } })]]);
+  writeFileSync(path, snapshot(tools({
+    minimum: -3, exclusiveMinimum: -4, maximum: 10, exclusiveMaximum: 10,
+  })));
+  assert.deepEqual(await compareBaseline(path, tools({ exclusiveMinimum: -3.5, maximum: 9.5 })), []);
+  assert.deepEqual(await compareBaseline(path, tools({ minimum: -4, exclusiveMaximum: 10.5 })), []);
+  assert.deepEqual(await compareBaseline(path, tools({
+    minimum: -4, exclusiveMinimum: -3, maximum: 8.5, exclusiveMaximum: 9.5,
+  })), [
+    { status: 'fail', message: 'search.offset tightened exclusiveMinimum.' },
+    { status: 'fail', message: 'search.offset tightened maximum.' },
+  ]);
+
+  const large = 2 ** 54;
+  writeFileSync(path, snapshot(tools({ minimum: -large, maximum: large })));
+  assert.deepEqual(await compareBaseline(path, tools({ exclusiveMinimum: -large, exclusiveMaximum: large })), [
+    { status: 'fail', message: 'search.offset tightened exclusiveMinimum.' },
+    { status: 'fail', message: 'search.offset tightened exclusiveMaximum.' },
+  ]);
+});
+
 test('malformed, missing and static baselines do not silently pass', async () => {
   const path = file('bad.json');
   writeFileSync(path, '{"format":"mcp-compat/1","tools":{"test":[]}}');
