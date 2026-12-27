@@ -136,6 +136,77 @@ test('zero minLength and minItems are compatible but a numeric minimum of zero c
   ]);
 });
 
+test('baseline detects nested uniqueness and tighter object property counts', async () => {
+  const path = file('collection-bounds.json');
+  const tools = (array = {}, object = {}) => new Map([['hello', shape({
+    type: 'object',
+    properties: { rows: { type: 'array', ...array, items: {
+      type: 'object', ...object, properties: { name: { type: 'string' } }
+    } } }
+  })]]);
+  // A version-1 snapshot without the new fields remains readable.
+  writeFileSync(path, JSON.stringify({ format: 'mcp-compat/1', tools: {
+    hello: { types: ['object'], properties: { rows: { types: ['array'], items: {
+      types: ['object'], properties: { name: { types: ['string'] } }
+    } } } }
+  } }));
+  const tightened = (...keys) => keys.map(key => ({
+    status: 'fail', message: key
+  }));
+  assert.deepEqual(await compareBaseline(path, tools({ uniqueItems: false }, { minProperties: 0 })), []);
+  assert.deepEqual(await compareBaseline(path, tools({ uniqueItems: true }, { minProperties: 1, maxProperties: 2 })), tightened(
+    'hello.rows now requires unique items.', 'hello.rows[] tightened minProperties.', 'hello.rows[] tightened maxProperties.'));
+  const constrained = tools({ uniqueItems: true }, { minProperties: 2, maxProperties: 4 });
+  const saved = snapshot(constrained);
+  const row = JSON.parse(saved).tools.hello.properties.rows;
+  assert.equal(row.uniqueItems, true);
+  assert.equal(row.items.minProperties, 2);
+  assert.equal(row.items.maxProperties, 4);
+  writeFileSync(path, saved);
+  assert.deepEqual(await compareBaseline(path, constrained), []);
+  assert.deepEqual(await compareBaseline(path, tools({ uniqueItems: false }, { minProperties: 1, maxProperties: 5 })), []);
+  assert.deepEqual(await compareBaseline(path, tools()), []);
+  assert.deepEqual(await compareBaseline(path, tools({ uniqueItems: true }, { minProperties: 3, maxProperties: 3 })), tightened(
+    'hello.rows[] tightened minProperties.', 'hello.rows[] tightened maxProperties.'));
+});
+
+test('collection keywords do not narrow inputs of unrelated types', async () => {
+  const path = file('inapplicable-collection-bounds.json');
+  const tools = field => new Map([['hello', shape({ type: 'object', properties: { value: field } })]]);
+  writeFileSync(path, snapshot(tools({ type: 'string' })));
+  assert.deepEqual(await compareBaseline(path, tools({ type: 'string', uniqueItems: true, minProperties: 1, maxProperties: 0 })), []);
+  writeFileSync(path, snapshot(tools({ type: ['array', 'null'] })));
+  assert.deepEqual(await compareBaseline(path, tools({ type: ['array', 'null'], uniqueItems: true })), [
+    { status: 'fail', message: 'hello.value now requires unique items.' },
+  ]);
+  writeFileSync(path, snapshot(tools({ type: 'array', maxItems: 1 })));
+  assert.deepEqual(await compareBaseline(path, tools({ type: 'array', maxItems: 1, uniqueItems: true })), []);
+});
+
+test('live bundle baseline rejects new collection restrictions without calling a tool', async () => {
+  const bundle = mkdtempSync(file('collection-bundle'));
+  writeFileSync(join(bundle, 'manifest.json'), read('examples/hello/manifest.json'));
+  const server = read('examples/hello/server.cjs');
+  const setField = field => writeFileSync(join(bundle, 'server.cjs'), server.replace(
+    'properties: {}', 'properties: { value: ' + JSON.stringify(field) + ' }'));
+  const cases = [
+    [{ type: 'array' }, { type: 'array', uniqueItems: true }, /hello.value now requires unique items/],
+    [{ type: 'object' }, { type: 'object', minProperties: 1 }, /hello.value tightened minProperties/],
+    [{ type: 'object', maxProperties: 3 }, { type: 'object', maxProperties: 2 }, /hello.value tightened maxProperties/],
+  ];
+  for (const [index, [previous, next, diagnostic]] of cases.entries()) {
+    const baseline = file('collection-live-' + index + '.json');
+    setField(previous);
+    await cli(['check', bundle, '--run', '--snapshot', baseline]);
+    setField(next);
+    const rejected = await cli(['check', bundle, '--run', '--baseline', baseline], 1);
+    assert.deepEqual(rejected.tools, ['hello']);
+    assert.match(rejected.checks.at(-1).message, diagnostic);
+    setField(previous);
+    await cli(['check', bundle, '--run', '--baseline', baseline]);
+  }
+});
+
 test('baseline bounds compare the integer values accepted by the previous schema', async () => {
   const path = file('integer-bounds.json');
   const tools = (type, minimum, maximum) => new Map([['search', shape({ type: 'object', properties: {
