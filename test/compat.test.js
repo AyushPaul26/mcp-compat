@@ -359,7 +359,7 @@ test('invalid options produce usage status 2', () => {
 test('Action reports outputs, summary and a nonzero exit for a missing tool', async () => {
   const output = join(root, 'out');
   const summary = join(root, 'summary');
-  const env = { INPUT_BUNDLE: await fixture(), INPUT_RUN: 'true', 'INPUT_REQUIRE-TOOLS': 'hello',
+  const env = { INPUT_BUNDLE: await fixture(), INPUT_RUN: 'true', INPUT_PROTOCOL: 'modern', 'INPUT_REQUIRE-TOOLS': 'hello',
     GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: summary };
   assert.equal(execute(['action.cjs'], env).status, 0);
   assert.match(readFileSync(output, 'utf8'), /result=pass\nprotocol=2026-07-28\ntool-count=1/);
