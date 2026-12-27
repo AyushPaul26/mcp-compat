@@ -98,6 +98,9 @@ export function htmlReport(view, report) {
     <p>${report.repair?.path === p.path ? 'Owner execute restored and SHA-256 verified. The publisher should preserve this permission in future builds.' : 'Use --fix on the matching Unix host or set owner execute when packing the launcher.'}</p></details>`);
   const tools = report.tools?.length ? `<details><summary>Discovered tools (${count(report)})</summary>
     <ul>${report.tools.map(name => `<li>${safe(name)}</li>`).join('')}</ul></details>` : '';
+  const untestedTools = report.toolTests?.missingTools ?? [];
+  const untested = untestedTools.length ? `<h2>Tools without tests</h2>
+    <ul>${untestedTools.map(name => `<li>${safe(name)}</li>`).join('')}</ul>` : '';
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
@@ -109,6 +112,7 @@ export function htmlReport(view, report) {
 <div class="heading"><h1>${safe(view.name)}</h1><span class="state ${outcome}">${outcome}</span></div>
 <dl>${fields.map(([k, v]) => `<div><dt>${k}</dt><dd><code>${safe(v)}</code></dd></div>`).join('')}</dl>
 ${report.toolTests ? '<p>' + safe(suiteSummary(report)) + '</p>' : ''}
+${untested}
 <h2>Checks</h2><section role="table" aria-label="Check results">
 <div class="row labels" role="row">${['Time (UTC)', 'Stage', 'Result', 'Details'].map(label => `<small role="columnheader">${label}</small>`).join('')}</div>
 ${rows.join('\n')}</section>
