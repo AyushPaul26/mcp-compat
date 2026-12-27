@@ -39,10 +39,12 @@ test('discovery and dry runs make zero calls, full coverage executes exactly the
   assert.equal(dry.skipped, 1);
   assert.equal(dry.called, 0);
   assert.equal(existsSync(join(folder, 'calls')), false);
-  const suite = run(folder, [greeting, { ...greeting, name: 'Second' }], ['--protocol', 'legacy', '--require-all-tools']).toolTests;
+  const html = join(folder, 'report.html');
+  const suite = run(folder, [greeting, { ...greeting, name: 'Second' }], ['--protocol', 'legacy', '--require-all-tools', '--report', html]).toolTests;
   assert.equal(suite.passed, 2);
   assert.deepEqual(suite.missingTools, []);
   assert.equal(suite.covered, 1);
+  assert.doesNotMatch(read(html), /Tools without tests/);
   assert.equal(read(join(folder, 'calls')), 'xx');
 });
 
@@ -61,15 +63,18 @@ test('invalid arguments or missing tools anywhere in the plan block every call',
   assert.equal(existsSync(join(folder, 'calls')), false);
 });
 
-test('missing coverage lists unplanned tools in JSON, blocks calls and shows up in JUnit', () => {
-  const folder = fixture(hello.replace('tools: [tool]', "tools: [tool, {...tool, name: 'other'}]"));
-  const xml = join(folder, 'check.xml');
-  const result = run(folder, [greeting], ['--require-all-tools', '--junit', xml], 1);
-  assert.deepEqual(result.toolTests.missingTools, ['other']);
+test('missing coverage lists unplanned tools in JSON and HTML, blocks calls and shows up in JUnit', () => {
+  const folder = fixture(hello.replace('tools: [tool]', "tools: [tool, {...tool, name: 'other<&>'}]"));
+  const xml = join(folder, 'check.xml'), html = join(folder, 'report.html');
+  const result = run(folder, [greeting], ['--require-all-tools', '--junit', xml, '--report', html], 1);
+  assert.deepEqual(result.toolTests.missingTools, ['other<&>']);
   assert.equal(result.toolTests.called, 0);
   assert.match(read(xml), /failures="1" skipped="1"/);
+  const report = read(html);
+  assert.match(report, /<h2>Tools without tests<\/h2>\s*<ul><li>other&lt;&amp;&gt;<\/li><\/ul>/);
+  assert.doesNotMatch(report, /other<&>/);
   const dry = run(folder, [greeting], ['--require-all-tools', '--dry-run'], 1);
-  assert.deepEqual(dry.toolTests.missingTools, ['other']);
+  assert.deepEqual(dry.toolTests.missingTools, ['other<&>']);
   assert.equal(dry.toolTests.skipped, 1);
   assert.equal(existsSync(join(folder, 'calls')), false);
 });
