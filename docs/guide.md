@@ -96,6 +96,8 @@ Calls run sequentially. `timeoutMs` limits one request and `maxDurationMs` check
 
 Reports show case names, tool names, timings, failure reasons and distinct tools with a passing test. Keep names free of sensitive data. Raw arguments, expected values and response bodies are omitted. Dry runs start the server for discovery and mark unexecuted tests as skipped. A passing case covers that input only.
 
+When `--require-all-tools` checks coverage, the JSON report lists discovered tools without a test case in `toolTests.missingTools`. An empty array means every discovered tool has a case, even if a case failed or was skipped. Only tools with a passing case count toward `toolTests.covered`. If the coverage check did not run, the report omits `missingTools`.
+
 ## Compare releases
 
 Use the same host, protocol and test configuration for both versions. Save a known working tool list, then compare a candidate against it.
@@ -106,6 +108,8 @@ mcp-compat check candidate.mcpb --run --baseline tools.json --report changes.htm
 ~~~
 
 Removed tools or fields, new required inputs, narrower types, restricted choices, tighter numeric or length bounds and newly closed objects can break clients. The comparison checks nested properties and array items. Optional additions pass. A removal is flagged even if the server still accepts arbitrary fields. Complex schema composition, references and patterns need manual review. This is a comparison of advertised inputs. No tool is invoked.
+
+For an offline walkthrough, run the [required-property example](../examples/hello/required-property.mjs) from the repository root with `node examples/hello/required-property.mjs`. It uses a temporary copy of `examples/hello`, prints the initial snapshot, then compares a newly required `name` property and the same property made optional. Expected exit codes are `0`, `1`, and `0`; the required-property diagnostic is `hello.name is now required.` The tracked example files are left unchanged.
 
 Only successful checks write a new snapshot. Snapshots include tool and property names, the negotiated protocol, selected constraints and hashes of enum values. Review them before sharing. Input defaults, descriptions and examples are omitted. A protocol change produces a warning because servers can expose different tools to different clients.
 

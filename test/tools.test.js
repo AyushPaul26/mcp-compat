@@ -35,12 +35,16 @@ test('discovery and dry runs make zero calls, full coverage executes exactly the
   const folder = fixture();
   assert.equal(run(folder).toolTests, undefined);
   const dry = run(folder, [greeting], ['--dry-run']).toolTests;
+  assert.equal('missingTools' in dry, false);
   assert.equal(dry.skipped, 1);
   assert.equal(dry.called, 0);
   assert.equal(existsSync(join(folder, 'calls')), false);
-  const suite = run(folder, [greeting, { ...greeting, name: 'Second' }], ['--protocol', 'legacy', '--require-all-tools']).toolTests;
+  const html = join(folder, 'report.html');
+  const suite = run(folder, [greeting, { ...greeting, name: 'Second' }], ['--protocol', 'legacy', '--require-all-tools', '--report', html]).toolTests;
   assert.equal(suite.passed, 2);
+  assert.deepEqual(suite.missingTools, []);
   assert.equal(suite.covered, 1);
+  assert.doesNotMatch(read(html), /Tools without tests/);
   assert.equal(read(join(folder, 'calls')), 'xx');
 });
 
@@ -72,12 +76,19 @@ test('both Draft-07 schema URLs validate tool arguments offline', () => {
   }
 });
 
-test('missing coverage blocks calls and shows up in JUnit', () => {
-  const folder = fixture(hello.replace('tools: [tool]', "tools: [tool, {...tool, name: 'other'}]"));
-  const xml = join(folder, 'check.xml');
-  const result = run(folder, [greeting], ['--require-all-tools', '--junit', xml], 1);
+test('missing coverage lists unplanned tools in JSON and HTML, blocks calls and shows up in JUnit', () => {
+  const folder = fixture(hello.replace('tools: [tool]', "tools: [tool, {...tool, name: 'other<&>'}]"));
+  const xml = join(folder, 'check.xml'), html = join(folder, 'report.html');
+  const result = run(folder, [greeting], ['--require-all-tools', '--junit', xml, '--report', html], 1);
+  assert.deepEqual(result.toolTests.missingTools, ['other<&>']);
   assert.equal(result.toolTests.called, 0);
   assert.match(read(xml), /failures="1" skipped="1"/);
+  const report = read(html);
+  assert.match(report, /<h2>Tools without tests<\/h2>\s*<ul><li>other&lt;&amp;&gt;<\/li><\/ul>/);
+  assert.doesNotMatch(report, /other<&>/);
+  const dry = run(folder, [greeting], ['--require-all-tools', '--dry-run'], 1);
+  assert.deepEqual(dry.toolTests.missingTools, ['other<&>']);
+  assert.equal(dry.toolTests.skipped, 1);
   assert.equal(existsSync(join(folder, 'calls')), false);
 });
 
@@ -94,9 +105,11 @@ test('unannotated, destructive or external tools require per-case opt-in', () =>
 test('a wrong answer fails even when discovery succeeds, reports escape names and omit payloads', () => {
   const folder = fixture(hello.replace('Hello!', 'private-response'));
   const xml = join(folder, 'check.xml'), html = join(folder, 'report.html');
-  const report = run(folder, [{ ...greeting, expect: { text: 'private-expected' } }], ['--junit', xml, '--report', html], 1);
+  const report = run(folder, [{ ...greeting, expect: { text: 'private-expected' } }], ['--require-all-tools', '--junit', xml, '--report', html], 1);
   assert.deepEqual(report.tools, ['hello']);
   assert.equal(report.toolTests.failed, 1);
+  assert.deepEqual(report.toolTests.missingTools, []);
+  assert.equal(report.toolTests.covered, 0);
   assert.match(read(xml), /&quot;you&quot; &lt;&amp;&gt;/);
   assert.match(read(xml), /failures="1"/);
   assert.match(read(html), /0\/1 tools with passing tests/);
@@ -139,13 +152,18 @@ test('a timed out tool is never retried and prevents subsequent calls', () => {
   assert.equal(read(join(folder, 'calls')), 'x');
 });
 
-test('Action exposes test counts and writes a JUnit report', () => {
+test('Action waits for slow modern discovery, calls the tool once and writes JUnit', () => {
+  // Delay startup past the 2.5 s auto fallback used with the default timeout.
+  const folder = fixture(`setTimeout(() => {\n${hello}\n}, 2700);`);
   const out = join(root, 'actions'), xml = join(root, 'action.xml'), summary = join(root, 'summary');
   const p = spawnSync(process.execPath, ['action.cjs'], { encoding: 'utf8', windowsHide: true, timeout: 20000,
-    env: { ...process.env, INPUT_BUNDLE: 'examples/hello', INPUT_RUN: 'true', INPUT_JUNIT: xml,
+    env: { ...process.env, INPUT_BUNDLE: folder, INPUT_RUN: 'true', INPUT_JUNIT: xml,
+      INPUT_PROTOCOL: 'modern',
       'INPUT_TOOL-TESTS': 'examples/hello.tests.json', 'INPUT_REQUIRE-ALL-TOOLS': 'true',
       GITHUB_OUTPUT: out, GITHUB_STEP_SUMMARY: summary } });
   assert.equal(p.status, 0, p.stdout + p.stderr);
+  assert.match(read(out), /^protocol=2026-07-28$/m);
+  assert.equal(read(join(folder, 'calls')), 'x');
   assert.match(read(out), /tests-passed=1\ntests-failed=0\ntests-skipped=0\ntools-covered=1/);
   assert.match(read(summary), /1\/1 tools with passing tests/);
   assert.match(read(xml), /tests="1" failures="0"/);
