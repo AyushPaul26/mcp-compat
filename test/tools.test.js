@@ -130,13 +130,18 @@ test('a timed out tool is never retried and prevents subsequent calls', () => {
   assert.equal(read(join(folder, 'calls')), 'x');
 });
 
-test('Action exposes test counts and writes a JUnit report', () => {
+test('Action waits for slow modern discovery, calls the tool once and writes JUnit', () => {
+  // Delay startup past the 2.5 s auto fallback used with the default timeout.
+  const folder = fixture(`setTimeout(() => {\n${hello}\n}, 2700);`);
   const out = join(root, 'actions'), xml = join(root, 'action.xml'), summary = join(root, 'summary');
   const p = spawnSync(process.execPath, ['action.cjs'], { encoding: 'utf8', windowsHide: true, timeout: 20000,
-    env: { ...process.env, INPUT_BUNDLE: 'examples/hello', INPUT_RUN: 'true', INPUT_JUNIT: xml,
+    env: { ...process.env, INPUT_BUNDLE: folder, INPUT_RUN: 'true', INPUT_JUNIT: xml,
+      INPUT_PROTOCOL: 'modern',
       'INPUT_TOOL-TESTS': 'examples/hello.tests.json', 'INPUT_REQUIRE-ALL-TOOLS': 'true',
       GITHUB_OUTPUT: out, GITHUB_STEP_SUMMARY: summary } });
   assert.equal(p.status, 0, p.stdout + p.stderr);
+  assert.match(read(out), /^protocol=2026-07-28$/m);
+  assert.equal(read(join(folder, 'calls')), 'x');
   assert.match(read(out), /tests-passed=1\ntests-failed=0\ntests-skipped=0\ntools-covered=1/);
   assert.match(read(summary), /1\/1 tools with passing tests/);
   assert.match(read(xml), /tests="1" failures="0"/);
